@@ -1,0 +1,98 @@
+# The GX surface this game actually uses
+#
+# Every GX function called directly from the engine (mgso_pal.rel), recovered
+# by tools/classify-rel.py from the REL's cross-module calls into the DOL.
+#
+# THIS IS THE PHASE 3 SPECIFICATION. The SDK's GX is ~200 functions; the
+# renderer only has to implement what the game calls. This list is that scope.
+#
+# Incomplete in one known way: it covers direct calls only. Display lists
+# (GXCallDisplayList) and raw FIFO writes bypass the API, so the renderer
+# still needs the FIFO command parser the design document calls for. The
+# Dolphin SDK-call log will confirm the rest.
+#
+# Regenerate:
+#   tools/classify-rel.py --asm build/phase0/out/mgso_pal/asm/*_text.s \
+#       --symbols config/symbols/main.dol.symbols.txt --out build/phase0/rel-areas.txt
+#
+GXBegin
+GXCallDisplayList
+GXClearVtxDesc
+GXCopyTex
+GXEnableTexOffsets
+GXFlush
+GXGetProjectionv
+GXGetScissor
+GXGetTexBufferSize
+GXGetTexObjData
+GXGetTexObjFmt
+GXGetTexObjHeight
+GXGetTexObjWidth
+GXInitLightAttn
+GXInitLightColor
+GXInitLightDir
+GXInitLightDistAttn
+GXInitLightPos
+GXInitLightSpot
+GXInitSpecularDir
+GXInitTexObj
+GXInitTexObjCI
+GXInitTexObjLOD
+GXInitTlutObj
+GXInvalidateTexAll
+GXInvalidateVtxCache
+GXLoadLightObjImm
+GXLoadPosMtxImm
+GXLoadTexObj
+GXLoadTlut
+GXProject
+GXResetWriteGatherPipe
+GXSetAlphaCompare
+GXSetAlphaUpdate
+GXSetArray
+GXSetBlendMode
+GXSetChanAmbColor
+GXSetChanCtrl
+GXSetChanMatColor
+GXSetColorUpdate
+GXSetCopyFilter
+GXSetCullMode
+GXSetDispCopyDst
+GXSetDispCopySrc
+GXSetDither
+GXSetFog
+GXSetIndTexCoordScale
+GXSetIndTexMtx
+GXSetIndTexOrder
+GXSetLineWidth
+GXSetMisc
+GXSetNumChans
+GXSetNumIndStages
+GXSetNumTevStages
+GXSetNumTexGens
+GXSetPixelFmt
+GXSetPointSize
+GXSetProjection
+GXSetScissor
+GXSetScissorBoxOffset
+GXSetTevAlphaIn
+GXSetTevAlphaOp
+GXSetTevColor
+GXSetTevColorIn
+GXSetTevColorOp
+GXSetTevColorS10
+GXSetTevDirect
+GXSetTevIndirect
+GXSetTevKColor
+GXSetTevKColorSel
+GXSetTevOp
+GXSetTevOrder
+GXSetTevSwapMode
+GXSetTevSwapModeTable
+GXSetTexCoordGen2
+GXSetTexCopyDst
+GXSetTexCopySrc
+GXSetVtxDesc
+GXSetVtxDescv
+GXSetZCompLoc
+GXSetZMode

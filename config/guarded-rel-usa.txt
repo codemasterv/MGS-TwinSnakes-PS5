@@ -1,0 +1,3 @@
+# REL functions the host intercepts on entry (host/main.c rel_entry_hooks).
+# 0x7F114BA0: the game's projection builder (widescreen: narrowed horizontal scale).
+0x7F114BA0
