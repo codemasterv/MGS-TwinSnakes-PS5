@@ -1,0 +1,327 @@
+diff --git a/src/app/pipeline.c b/src/app/pipeline.c
+index 9526e45..5e9f8b3 100644
+--- a/src/app/pipeline.c
++++ b/src/app/pipeline.c
+@@ -293,6 +293,25 @@ static u64 llvm_job_hash(const LLVMChunkJob* job) {
+     if (!write_journal)
+         write_journal = "0";
+     hash = hash_bytes(hash, write_journal, strlen(write_journal));
++    /* Every environment switch that changes the generated code is part of
++     * the key. Without this, a second run with the same binary and a switch
++     * flipped quietly reused the first run's objects (HANDOFF F369). */
++    {
++        static const char* const switches[] = {
++            "DOLRECOMP_ENTER_EVERY_BLOCK", "DOLRECOMP_MEM2_BASE",
++            "DOLRECOMP_EE_EXIT_WHEN_PENDING", "DOLRECOMP_FP_NATIVE",
++            "DOLRECOMP_PURE_EXTERNAL", "DOLRECOMP_NATIVE_SERVICES",
++            "DOLRECOMP_LLVM_OPT_LEVEL", "DOLRECOMP_NO_THINLTO",
++            "DOLRECOMP_ENTER_TRAP_POINTS", "DOLRECOMP_ENTER_DATA_REFS",
++            "DOLRECOMP_GUARDED_ENTRIES", "DOLRECOMP_EXTERNAL_RANGES",
++        };
++        size_t k;
++        for (k = 0; k < sizeof switches / sizeof switches[0]; ++k) {
++            const char* v = getenv(switches[k]);
++            hash = hash_bytes(hash, switches[k], strlen(switches[k]));
++            hash = hash_bytes(hash, v ? v : "", v ? strlen(v) : 0u);
++        }
++    }
+     // Host triples must distinguish caches when no target was requested.
+     char triple[256];
+     DolLLVMOptions target_options = {0};
+@@ -539,7 +558,16 @@ static int prepare_llvm_function_abis(const LoadedCodeSection* sections,
+             }
+             dolir_module_free(&module);
+         }
+-    if (runtime == DOLLLVM_RUNTIME_MODERNGEKKO)
++    /* DOLRECOMP_NATIVE_SERVICES=1 lifts the exception and memory-service
++     * blockers for the default runtime too, so functions with generic memory
++     * accesses can still be called natively. Valid when the runtime's
++     * external_read/external_write never raise a guest exception and never
++     * need the guest's registers - true of Twin Snakes' host, whose calls
++     * between native functions otherwise all went back through its run
++     * loop (HANDOFF F366). */
++    const char* native_services = getenv("DOLRECOMP_NATIVE_SERVICES");
++    if (runtime == DOLLLVM_RUNTIME_MODERNGEKKO ||
++        (native_services && native_services[0] && native_services[0] != '0'))
+         dolllvm_enable_native_services(ranges, range_count);
+     if (!dolllvm_propagate_function_abis(ranges, range_count, edges,
+                                          edge_count))
+@@ -551,11 +579,86 @@ fail:
+     return 0;
+ }
+ 
++/* CODE ADDRESSES HELD IN DATA (DOLRECOMP_ENTER_DATA_REFS=1).
++ *
++ * An indirect branch can reach any address the program can compute, and
++ * the addresses a program computes branch targets from are the ones stored
++ * in its data: switch jump tables, function pointers, vtables. Direct
++ * branch targets are entries already; these were not, so a `bctr` into a
++ * switch case left native code at an address with no entry and the
++ * runtime interpreted from there. A runtime without an interpreter cannot,
++ * and making every block an entry was the price of that - most of a
++ * native build's code size and compile time (Twin Snakes, HANDOFF F370).
++ *
++ * Every aligned word of every non-executable section whose value is a code
++ * address becomes an entry. A REL's sections are relocated before this
++ * runs, so its jump tables already hold final addresses. A word of data
++ * that only happens to look like a code address costs one extra entry,
++ * nothing more. The two frontends fill this before emitting and clear it
++ * after. */
++static const u32* data_ref_entries;
++static u32 data_ref_entry_count;
++
++static int enter_data_refs(void) {
++    const char* e = getenv("DOLRECOMP_ENTER_DATA_REFS");
++    return e && e[0] && e[0] != '0';
++}
++
++static int note_data_refs(const u8* data, u32 size, u32** list, u32* count,
++                          u32* capacity) {
++    for (u32 offset = 0; data && offset + 4u <= size; offset += 4u) {
++        if (*count == *capacity) {
++            u32 grown = *capacity ? *capacity * 2u : 4096u;
++            u32* bigger = (u32*)realloc(*list, grown * sizeof(**list));
++            if (!bigger)
++                return 0;
++            *list = bigger;
++            *capacity = grown;
++        }
++        u32 value = read_be32(data + offset);
++        if ((value & 3u) == 0u)
++            (*list)[(*count)++] = value;
++    }
++    return 1;
++}
++
++/* DOLRECOMP_EXTRA_ENTRIES=<file>: more entries, one address per line.
++ * For what another binary enters in this one - a REL entering its DOL's
++ * register save helpers part-way, which the DOL itself never does. A list
++ * the caller derives from the other binary's relocations; addresses that
++ * are not code in the binary being built are ignored like any other. */
++static int note_extra_entries(u32** list, u32* count, u32* capacity) {
++    const char* path = getenv("DOLRECOMP_EXTRA_ENTRIES");
++    if (!path || !path[0])
++        return 1;
++    FILE* file = fopen(path, "r");
++    if (!file) {
++        fprintf(stderr, "error: DOLRECOMP_EXTRA_ENTRIES: cannot open %s\n", path);
++        return 0;
++    }
++    char line[64];
++    while (fgets(line, sizeof line, file)) {
++        char* end = NULL;
++        unsigned long value = strtoul(line, &end, 0);
++        if (end == line)
++            continue;
++        u8 word[4] = {(u8)(value >> 24), (u8)(value >> 16), (u8)(value >> 8),
++                      (u8)value};
++        if (!note_data_refs(word, 4u, list, count, capacity)) {
++            fclose(file);
++            return 0;
++        }
++    }
++    fclose(file);
++    return 1;
++}
++
+ static u32* collect_llvm_entry_points(const LoadedCodeSection* sections,
+                                       u32 section_count, u32 program_entry,
+                                       const DolRecompSymbolMap* symbols,
+                                       u32* result_count) {
+-    size_t capacity = 1u + (symbols ? symbols->count : 0u);
++    size_t capacity = 1u + (symbols ? symbols->count : 0u) +
++                      data_ref_entry_count;
+     for (u32 i = 0; i < section_count; i++)
+         capacity += sections[i].size / 4u;
+     u32* points = (u32*)malloc(capacity * sizeof(*points));
+@@ -571,6 +674,10 @@ static u32* collect_llvm_entry_points(const LoadedCodeSection* sections,
+                 points[count++] = address;
+         }
+     }
++    for (u32 i = 0; i < data_ref_entry_count; i++) {
++        if (llvm_code_address(sections, section_count, data_ref_entries[i]))
++            points[count++] = data_ref_entries[i];
++    }
+     for (u32 section_index = 0; section_index < section_count;
+          section_index++) {
+         const LoadedCodeSection* section = &sections[section_index];
+@@ -699,12 +806,27 @@ static int emit_llvm_chunk_job(const void* data, void* user) {
+     options.profile_use_path = job->profile_use_path;
+     options.partition_seed = job->partition_seed;
+     options.state_in_memory = job->state_in_memory;
+-    options.emit_thinlto = 1;
++    /* DOLRECOMP_NO_THINLTO=1 skips the ThinLTO summaries written beside
++     * every object: a runtime that links the objects as they are never
++     * reads them, and a player's first build pays for writing them. */
++    {
++        const char* no_thinlto = getenv("DOLRECOMP_NO_THINLTO");
++        options.emit_thinlto =
++            (no_thinlto && no_thinlto[0] && no_thinlto[0] != '0') ? 0 : 1;
++    }
+     options.thinlto_path = job->thinlto_path;
+     options.fixed_memory_layout = 1;
+     options.ram_size = job->ram_size;
+     options.mem2_size = job->mem2_size;
+-    options.optimization_level = 3;
++    /* DOLRECOMP_LLVM_OPT_LEVEL=0..3 (default 3). Twin Snakes' rule is -O2
++     * for generated code, and a player's first build is paid in the
++     * optimiser's time (HANDOFF F369). */
++    {
++        const char* level = getenv("DOLRECOMP_LLVM_OPT_LEVEL");
++        options.optimization_level =
++            (level && level[0] >= '0' && level[0] <= '3' && !level[1])
++                ? level[0] - '0' : 3;
++    }
+     options.verify = 1;
+     options.function_ranges = job->ranges;
+     options.function_range_count = job->range_count;
+@@ -1048,6 +1170,55 @@ static int emit_code_sections_llvm(const LoadedCodeSection* sections,
+                 dolllvm_report_abi_stats(ranges, range_count, triple, stdout);
+         }
+     }
++    /* FUNCTIONS OF ANOTHER BINARY LINKED INTO THE SAME MODULE
++     * (DOLRECOMP_EXTERNAL_RANGES=<file of "start end" hex pairs>).
++     *
++     * A call to an address outside this binary has no range, so the emitter
++     * cannot call it directly and exits to the runtime, which dispatches the
++     * callee and, when it returns, dispatches back: two trips through the
++     * host per call. A REL calls its DOL's SDK all the time - Twin Snakes'
++     * engine calls PSMTXMultVec, PSVECNormalize, GXSetArray thousands of
++     * times a frame (HANDOFF F386). When both are linked into one module
++     * the DOL's func_XXXXXXXX_budget symbols are there to call, so listed
++     * ranges are given to the emitter - and only to it: the dispatch header
++     * still describes this binary alone. */
++    DolLLVMFunctionRange* job_ranges = ranges;
++    u32 job_range_count = range_count;
++    {
++        const char* ext = getenv("DOLRECOMP_EXTERNAL_RANGES");
++        FILE* ef = (ext && ext[0]) ? fopen(ext, "r") : NULL;
++        if (ext && ext[0] && !ef) {
++            fprintf(stderr, "error: DOLRECOMP_EXTERNAL_RANGES: cannot open %s\n", ext);
++            goto fail;
++        }
++        if (ef) {
++            u32 cap = range_count + 4096u, n = range_count;
++            unsigned long a, b;
++            DolLLVMFunctionRange* all =
++                (DolLLVMFunctionRange*)calloc(cap, sizeof(*all));
++            if (!all) { fclose(ef); goto fail; }
++            memcpy(all, ranges, (size_t)range_count * sizeof(*all));
++            while (fscanf(ef, "%lx %lx", &a, &b) == 2) {
++                if (n == cap) {
++                    DolLLVMFunctionRange* grown = (DolLLVMFunctionRange*)realloc(
++                        all, (size_t)(cap * 2u) * sizeof(*all));
++                    if (!grown) { free(all); fclose(ef); goto fail; }
++                    memset(grown + cap, 0, (size_t)cap * sizeof(*grown));
++                    all = grown;
++                    cap *= 2u;
++                }
++                if (llvm_range_for(ranges, range_count, (u32)a)) continue;
++                all[n].start = (u32)a;
++                all[n].end = (u32)b;
++                ++n;
++            }
++            fclose(ef);
++            job_ranges = all;
++            job_range_count = n;
++            printf("external ranges: %u functions of the other binary callable directly\n",
++                   n - range_count);
++        }
++    }
+     u32 emitted_range_count = 0;
+     for (u32 s = 0; s < section_count; s++) {
+         const LoadedCodeSection* section = &sections[s];
+@@ -1142,8 +1313,8 @@ static int emit_code_sections_llvm(const LoadedCodeSection* sections,
+                 target_job->function_address = function_address;
+                 target_job->index = output_index * profile_count + variant + 1u;
+                 target_job->total = range_count * profile_count;
+-                target_job->ranges = ranges;
+-                target_job->range_count = range_count;
++                target_job->ranges = job_ranges;
++                target_job->range_count = job_range_count;
+                 target_job->entry_points = entry_points;
+                 target_job->entry_point_count = entry_point_count;
+                 target_job->target_profile = profiles[variant];
+@@ -1680,9 +1851,39 @@ int emit_dol_split(const DOLFile* dol, const char* output_path,
+         section->embedded_data_mode = EMBEDDED_DATA_DOL;
+     }
+ 
+-    return emit_code_sections_split(sections, section_count, output_path, cpu,
+-                                    dol->header.entry_point, jobs,
+-                                    local_chunks_dir, symbols, options);
++    u32* refs = NULL;
++    u32 ref_count = 0, ref_capacity = 0;
++#ifdef DOLRECOMP_ENABLE_LLVM
++    if (enter_data_refs()) {
++        for (u32 i = 0; i < DOL_NUM_DATA; i++) {
++            u32 offset = dol->header.data_offsets[i];
++            u32 size = dol->header.data_sizes[i];
++            if (!size || offset > dol->file_size || size > dol->file_size - offset)
++                continue;
++            if (!note_data_refs(dol->file_data + offset, size, &refs,
++                                &ref_count, &ref_capacity)) {
++                free(refs);
++                fprintf(stderr, "error: out of memory\n");
++                return 0;
++            }
++        }
++    }
++    if (!note_extra_entries(&refs, &ref_count, &ref_capacity)) {
++        free(refs);
++        return 0;
++    }
++    data_ref_entries = refs;
++    data_ref_entry_count = ref_count;
++#endif
++    int ok = emit_code_sections_split(sections, section_count, output_path, cpu,
++                                      dol->header.entry_point, jobs,
++                                      local_chunks_dir, symbols, options);
++#ifdef DOLRECOMP_ENABLE_LLVM
++    data_ref_entries = NULL;
++    data_ref_entry_count = 0;
++#endif
++    free(refs);
++    return ok;
+ }
+ 
+ int emit_rpx_split(const RPXFile* rpx, const char* output_path,
+@@ -1736,9 +1937,39 @@ int emit_rel_split(const RELFile* rel, const char* output_path,
+         section->embedded_data_mode = EMBEDDED_DATA_DOL;
+     }
+ 
++    u32* refs = NULL;
++    u32 ref_count = 0, ref_capacity = 0;
++#ifdef DOLRECOMP_ENABLE_LLVM
++    if (enter_data_refs()) {
++        for (u32 i = 0; i < rel->section_count; i++) {
++            const RELSection* data = &rel->sections[i];
++            if (data->executable || !data->data || !data->size)
++                continue;
++            if (!note_data_refs(data->data, data->size, &refs, &ref_count,
++                                &ref_capacity)) {
++                free(refs);
++                free(sections);
++                fprintf(stderr, "error: out of memory\n");
++                return 0;
++            }
++        }
++    }
++    if (!note_extra_entries(&refs, &ref_count, &ref_capacity)) {
++        free(refs);
++        free(sections);
++        return 0;
++    }
++    data_ref_entries = refs;
++    data_ref_entry_count = ref_count;
++#endif
+     int ok = emit_code_sections_split(sections, section_count, output_path, cpu,
+                                       rel->entry_point, jobs, local_chunks_dir,
+                                       NULL, options);
++#ifdef DOLRECOMP_ENABLE_LLVM
++    data_ref_entries = NULL;
++    data_ref_entry_count = 0;
++#endif
++    free(refs);
+     free(sections);
+     return ok;
+ }

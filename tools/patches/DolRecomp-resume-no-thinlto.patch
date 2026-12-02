@@ -1,0 +1,14 @@
+--- a/src/app/pipeline.c	2026-11-28 21:50:19.252943803 +0000
++++ b/src/app/pipeline.c	2026-11-28 21:50:19.253017597 +0000
+@@ -731,8 +731,10 @@
+ }
+ 
+ static int reuse_llvm_object(const LLVMChunkJob* job) {
++    const char* no_thinlto = getenv("DOLRECOMP_NO_THINLTO");
++    int need_bc = !(no_thinlto && no_thinlto[0] && no_thinlto[0] != '0');
+     if (getenv("DOLRECOMP_LLVM_RESUME") && valid_object_file(job, job->path) &&
+-        file_exists(job->thinlto_path) && valid_llvm_job_stamp(job))
++        (!need_bc || file_exists(job->thinlto_path)) && valid_llvm_job_stamp(job))
+         return 1;
+     if (!job->cache_path[0] || !valid_object_file(job, job->cache_path) ||
+         !file_exists(job->cache_bitcode_path) ||
